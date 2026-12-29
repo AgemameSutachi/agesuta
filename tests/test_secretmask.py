@@ -350,3 +350,48 @@ def test_install_secret_mask_is_idempotent():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# --- T-304: Cloudflare 形式（接頭辞なし・項目名だけが手がかり）の値 ---
+# 値はすべて架空（英字の連番）。Cloudflare の API トークンは接頭辞を持たない
+# 40 文字前後の英数字（"-" "_" を含みうる）なので、形では判別できず、
+# 項目名（CLOUDFLARE_API_TOKEN / API_TOKEN 等）だけが手がかりになる。
+_FAKE_CF_TOKEN = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_Ab"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # 2026-09-06 に実際に素通りした形（ConfigManager のログ形式）
+        f"INIファイル読込変更 key=[CLOUDFLARE_API_TOKEN]: '{_FAKE_CF_TOKEN}' (型: str)",
+        f"INIファイル読込変更 key=[API_TOKEN]: '{_FAKE_CF_TOKEN}' (型: str)",
+        f"CLOUDFLARE_API_TOKEN={_FAKE_CF_TOKEN}",
+        f"API_TOKEN: {_FAKE_CF_TOKEN}",
+        f'{{"api_token": "{_FAKE_CF_TOKEN}"}}',
+        f"cf_api_token = {_FAKE_CF_TOKEN}",
+        f"client_secret_key: {_FAKE_CF_TOKEN}",
+    ],
+)
+def test_cloudflare_style_unprefixed_token_is_masked(text):
+    """接頭辞のない Cloudflare 形式の値も、項目名が付いていれば伏せる（T-304）"""
+    masked = mask_secrets_in_text(text)
+    assert _FAKE_CF_TOKEN not in masked, f"素通りした: {masked}"
+    assert count_secrets_in_text(text) >= 1
+    assert count_secrets_in_text(masked) == 0
+    # 項目名は障害調査のために残す
+    assert "TOKEN" in masked.upper() or "SECRET" in masked.upper()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "max_tokens: 4096",
+        "token_count = 12345678901234567890",
+        "ZONE_ID: 0123456789abcdef0123456789abcdef",
+        "key=[API_TOKEN]: '' (型: str)",
+    ],
+)
+def test_token_like_names_that_are_not_secrets_are_not_masked(text):
+    """ "token" を含むが秘密ではない項目・空値は書き換えない（誤検出の防止）"""
+    assert mask_secrets_in_text(text) == text
+    assert count_secrets_in_text(text) == 0

@@ -116,6 +116,7 @@ handler.setFormatter(wrap_formatter(handler.formatter))
 - OpenAI形式のシークレットキー（`sk-`）
 - GitHubの個人アクセストークン（`ghp_`）
 - 汎用トークン接頭辞（`tk_`）
+- 項目名が `api_token` / `access_token` / `auth_token` / `secret_key` / `private_key` / `token` / `secret` の値（`CLOUDFLARE_API_TOKEN=...`、`key=[API_TOKEN]: '...'`、JSON形式の `"api_token": "..."` 等。接頭辞のない Cloudflare の API トークンもこの形で拾う）
 
 ### 拾えないもの
 
@@ -136,6 +137,16 @@ handler.setFormatter(wrap_formatter(handler.formatter))
 ## ライセンス
 
 このプロジェクトはMITライセンスの下で提供されます - 詳細については LICENSE ファイルを参照してください。
+
+## 変更履歴 (0.1.25 / 2026-11-07)
+
+設定値と認証情報の伏せ字の直しを公開しました（窓口台帳 T-315）。
+
+- **`configmanager.py`（T-298）**: 設定値を平文でログに出していた問題を修正。
+  - 項目名に `token`（複数形 `tokens` は除く）/ `secret` / `password` / `passwd` / `api_key` / `credential` / `private_key` / `webhook` を含む設定は、ログでは値を `<伏せ字: N文字>` と表示する。空・None はそのまま表示する（未設定かどうかは調査に要るため）。型変換失敗の例外文言に含まれる値も伏せる。
+  - ロガーを secretmask を通すアダプタで包んだ。以前は `CustomLogger.log_main()` より先に `ConfigManager` を作ると、マスク付きハンドラがまだ無いため、型変換失敗の WARNING が lastResort ハンドラ経由で生の値のまま stderr へ出ていた（2026-09-08 に再現済み）。呼び出し順に依らず伏せる。
+  - `ConfigManager.logger` は `logging.LoggerAdapter` になった（`info()` 等の呼び出しは従来どおり）。
+- **`secretmask.py`（T-304）**: 接頭辞のない Cloudflare 形式の値が項目名つきでも素通りしていた問題を修正。項目名を追加し、項目名直後の `]`・引用符を許した。以前から README に書いていた JSON 形式（`"api_key": "..."`）も、実際には拾えていなかったため、これで拾うようになった。`max_tokens: 4096` のような値は書き換えない。
 
 ## 変更履歴 (0.1.20 / 2026-07-12)
 

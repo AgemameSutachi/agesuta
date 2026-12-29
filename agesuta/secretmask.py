@@ -46,10 +46,20 @@ _SECRET_PATTERNS = [
     # → キーワード直前の境界条件を、英数字（A-Za-z0-9）が直前に無ければ
     # 一致してよい形に緩め（"_"の直前は許可）、誤検出は従来どおり
     # 文字（アルファベット）が直前にある場合だけ防ぐ。
+    # T-304（2026-09-06 実測）: Cloudflare の API トークンは接頭辞を持たず、
+    # 形では判別できない。実際に素通りしたのは "key=[CLOUDFLARE_API_TOKEN]: '値'"
+    # （ConfigManager のログ形式）と "API_TOKEN=値" の形だった。
+    # → 項目名に api_token / access_token / auth_token / secret_key /
+    #   private_key / token / secret を加え、項目名の直後の "]"（角括弧で
+    #   囲んだ項目名の表示）または引用符（JSON の "api_token": "値"）を
+    #   区切りの前に1個だけ許す。
+    #   "max_tokens: 4096" や "token_count = ..." は、項目名の直後が区切りで
+    #   ないため一致しない。空値（'' のみ）は値の文字クラスで一致しない。
     re.compile(
         r"(?i)(?<![A-Za-z0-9])(slack_token|slack_app_token|app_password|client_secret|"
-        r"api_key|apikey|openai_api_key|github_token|password)"
-        r"(\s*[=:]\s*)([\"']?)([^\s,;\"'\)\]}]+)"
+        r"api_key|apikey|openai_api_key|github_token|password|api_token|access_token|"
+        r"auth_token|secret_key|private_key|token|secret)"
+        r"([\]\"']?\s*[=:]\s*)([\"']?)([^\s,;\"'\)\]}]+)"
     ),
     # --- 一致した箇所ごと隠すパターン(その形式でしかありえないもの) ---
     # YouTube Data API のキー

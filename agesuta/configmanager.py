@@ -1,7 +1,38 @@
 import logging
 import os
+import re
 import configparser
 from pathlib import Path
+
+from .secretmask import mask_secrets_in_text
+
+# T-298: 設定値をログへ出すとき、項目名から秘密と判断できるものは値を伏せる。
+# secretmask の形式パターンは接頭辞のある値（xoxb- 等）しか拾えず、
+# Cloudflare の API トークンやパスワードのような接頭辞のない値は、
+# ConfigManager 自身が項目名で判断しないと伏せられない。
+# "max_tokens" のような複数形は秘密ではないため token の直後の "s" を除く。
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(token(?!s)|secret|passwd|password|api_?key|credential|private_?key|webhook)"
+)
+
+
+def _is_sensitive_key(key) -> bool:
+    """項目名が認証情報らしいかを判定する。"""
+    return bool(_SENSITIVE_KEY_RE.search(str(key)))
+
+
+class _MaskingLoggerAdapter(logging.LoggerAdapter):
+    """ログの本文を secretmask に通してから渡すアダプタ。
+
+    T-298（2026-09-08 再現）: マスクはハンドラの Formatter に組み込む設計のため、
+    ConfigManager を CustomLogger.log_main() より先に作ると、マスク付きの
+    ハンドラがまだ無く、WARNING 以上が lastResort ハンドラ経由で生のまま
+    stderr へ出ていた。ハンドラの構成や呼び出し順に依らず伏せるため、
+    ConfigManager 側でも本文を伏せてから渡す（二重に通しても冪等）。
+    """
+
+    def process(self, msg, kwargs):
+        return mask_secrets_in_text(str(msg)), kwargs
 
 
 class ConfigManager:
@@ -25,10 +56,13 @@ class ConfigManager:
             config_path = os.path.basename(os.getcwd()) + ".ini"
         self.config_path = str(Path(config_path).absolute())
         self.encoding = encoding
-        self.logger = (
-            logger_instance
-            if logger_instance is not None
-            else logging.getLogger(__name__)
+        self.logger = _MaskingLoggerAdapter(
+            (
+                logger_instance
+                if logger_instance is not None
+                else logging.getLogger(__name__)
+            ),
+            {},
         )
 
         # config_dic のキーの順序を default_dic_initial に合わせる
@@ -44,6 +78,25 @@ class ConfigManager:
         else:
             self.logger.info(f"設定ファイルを読み込みます: {self.config_path}")
             self._load_config(flag_first=True)
+
+    @staticmethod
+    def _shown(key, value, use_repr: bool = False) -> str:
+        """ログに載せるための値の表示を返す。秘密らしい項目の値は伏せる。
+
+        値が入っているかどうかは調査に要るため、空・None はそのまま見せ、
+        中身がある場合は長さだけを示す。
+        """
+        if _is_sensitive_key(key) and value not in (None, ""):
+            return f"<伏せ字: {len(str(value))}文字>"
+        return repr(value) if use_repr else str(value)
+
+    @staticmethod
+    def _hide_in(key, value_str, error) -> str:
+        """例外メッセージに含まれる値を伏せる（int() の失敗文言は値を含むため）。"""
+        text = str(error)
+        if _is_sensitive_key(key) and value_str:
+            text = text.replace(str(value_str), ConfigManager._shown(key, value_str))
+        return text
 
     def _apply_type_to_initial_defaults(self):
         """
@@ -68,7 +121,7 @@ class ConfigManager:
                 # type_dic に定義がない場合は、そのままの値を使用
                 self.config_dic[key] = default_raw_value
             self.logger.info(
-                f"初期デフォルト適用: {key}: {self.config_dic.get(key)} (型: {type(self.config_dic.get(key)).__name__})"
+                f"初期デフォルト適用: {key}: {self._shown(key, self.config_dic.get(key))} (型: {type(self.config_dic.get(key)).__name__})"
             )
 
     def _load_config(self, flag_first=False):
@@ -134,8 +187,8 @@ class ConfigManager:
                                 converted_value
                             ) != type(old_value_for_comparison):
                                 self.logger.info(
-                                    f"INIファイル読込変更 key=[{key}]: {repr(old_value_for_comparison)} (型: {type(old_value_for_comparison).__name__}) "
-                                    f"→ {repr(converted_value)} (型: {type(converted_value).__name__})"
+                                    f"INIファイル読込変更 key=[{key}]: {self._shown(key, old_value_for_comparison, True)} (型: {type(old_value_for_comparison).__name__}) "
+                                    f"→ {self._shown(key, converted_value, True)} (型: {type(converted_value).__name__})"
                                 )
                             self.config_dic[key] = converted_value
                         else:
@@ -145,13 +198,13 @@ class ConfigManager:
                                 value_from_file_str
                             ) != type(old_value_for_comparison):
                                 self.logger.info(
-                                    f"INIファイル読込変更 key=[{key}]: {repr(old_value_for_comparison)} (型: {type(old_value_for_comparison).__name__}) "
-                                    f"→ {repr(value_from_file_str)} (型: {type(value_from_file_str).__name__})"
+                                    f"INIファイル読込変更 key=[{key}]: {self._shown(key, old_value_for_comparison, True)} (型: {type(old_value_for_comparison).__name__}) "
+                                    f"→ {self._shown(key, value_from_file_str, True)} (型: {type(value_from_file_str).__name__})"
                                 )
                             self.config_dic[key] = value_from_file_str
                     else:  # 設定ファイルにキーが存在しない場合
                         self.logger.info(
-                            f"キー '{key}' が設定ファイルにありません。初期デフォルト値 (型適用後) '{fallback_value_for_key}' を使用します。"
+                            f"キー '{key}' が設定ファイルにありません。初期デフォルト値 (型適用後) '{self._shown(key, fallback_value_for_key)}' を使用します。"
                         )
                         self.config_dic[key] = fallback_value_for_key
         except configparser.Error as e:
@@ -186,20 +239,20 @@ class ConfigManager:
                     ):
                         self.config_dic[key] = converted_env_value
                         self.logger.info(
-                            f"環境変数 '{key.upper()}' ({env_var_value}) が優先されました: "
-                            f"設定値 {key} が '{current_value}' から '{converted_env_value}' (型: {type(converted_env_value).__name__}) に変更されました。"
+                            f"環境変数 '{key.upper()}' ({self._shown(key, env_var_value)}) が優先されました: "
+                            f"設定値 {key} が '{self._shown(key, current_value)}' から '{self._shown(key, converted_env_value)}' (型: {type(converted_env_value).__name__}) に変更されました。"
                         )
                     elif not isinstance(converted_env_value, expected_type):
                         self.logger.warning(
-                            f"環境変数 '{key.upper()}' の値 '{env_var_value}' を期待される型 '{expected_type.__name__}' に変換できませんでした。INIファイルまたはデフォルト値が保持されます。"
+                            f"環境変数 '{key.upper()}' の値 '{self._shown(key, env_var_value)}' を期待される型 '{expected_type.__name__}' に変換できませんでした。INIファイルまたはデフォルト値が保持されます。"
                         )
                 else:
                     # 型定義がない場合、環境変数を文字列としてそのまま優先
                     if env_var_value != current_value:
                         self.config_dic[key] = env_var_value
                         self.logger.info(
-                            f"環境変数 '{key.upper()}' ({env_var_value}) が優先されました: "
-                            f"設定値 {key} が '{current_value}' から '{env_var_value}' (型: {type(env_var_value).__name__}) に変更されました。"
+                            f"環境変数 '{key.upper()}' ({self._shown(key, env_var_value)}) が優先されました: "
+                            f"設定値 {key} が '{self._shown(key, current_value)}' から '{self._shown(key, env_var_value)}' (型: {type(env_var_value).__name__}) に変更されました。"
                         )
 
         # default_dic_initial にはなく、ファイルにのみ存在する設定の扱い (オプション)
@@ -221,36 +274,36 @@ class ConfigManager:
                             self.config_dic[key_in_file] = converted
                             if flag_first:
                                 self.logger.info(
-                                    f"ファイルから追加読込 (型変換有): {key_in_file}: {converted} (型: {type(converted).__name__})"
+                                    f"ファイルから追加読込 (型変換有): {key_in_file}: {self._shown(key_in_file, converted)} (型: {type(converted).__name__})"
                                 )
                             # else:
                             #     self.logger.debug(
-                            #         f"ファイルから追加読込 (型変換有): {key_in_file}: {converted} (型: {type(converted).__name__})"
+                            #         f"ファイルから追加読込 (型変換有): {key_in_file}: {self._shown(key_in_file, converted)} (型: {type(converted).__name__})"
                             #     )
                         else:
                             self.logger.warning(
-                                f"ファイルにのみ存在するキー '{key_in_file}' の値 '{value_str}' を型 '{expected_type.__name__}' に変換できませんでした。スキップします。"
+                                f"ファイルにのみ存在するキー '{key_in_file}' の値 '{self._shown(key_in_file, value_str)}' を型 '{expected_type.__name__}' に変換できませんでした。スキップします。"
                             )
                     else:
                         self.config_dic[key_in_file] = value_str  # 型定義なしなら文字列
                         if flag_first:
                             self.logger.info(
-                                f"ファイルから追加読込 (型定義なし): {key_in_file}: {value_str} (型: {type(value_str).__name__})"
+                                f"ファイルから追加読込 (型定義なし): {key_in_file}: {self._shown(key_in_file, value_str)} (型: {type(value_str).__name__})"
                             )
                         # else:
                         #     self.logger.debug(
-                        #         f"ファイルから追加読込 (型定義なし): {key_in_file}: {value_str} (型: {type(value_str).__name__})"
+                        #         f"ファイルから追加読込 (型定義なし): {key_in_file}: {self._shown(key_in_file, value_str)} (型: {type(value_str).__name__})"
                         #     )
 
         # 最終的な読み込み結果のログ出力
         for key in self.default_dic_initial.keys():
             if flag_first:
                 self.logger.info(
-                    f"最終読み込み結果: {key}: {self.config_dic.get(key)} (型: {type(self.config_dic.get(key)).__name__})"
+                    f"最終読み込み結果: {key}: {self._shown(key, self.config_dic.get(key))} (型: {type(self.config_dic.get(key)).__name__})"
                 )
             # else:
             #     self.logger.debug(
-            #         f"最終読み込み結果: {key}: {self.config_dic.get(key)} (型: {type(self.config_dic.get(key)).__name__})"
+            #         f"最終読み込み結果: {key}: {self._shown(key, self.config_dic.get(key))} (型: {type(self.config_dic.get(key)).__name__})"
             #     )
 
     def _convert_value(self, value_str: str, expected_type, key: str, fallback_value):
@@ -279,20 +332,20 @@ class ConfigManager:
             else:
                 # サポートされていない型定義の場合
                 self.logger.warning(
-                    f"キー '{key}' の値 '{value_str}' に対する型 '{expected_type.__name__}' の自動変換は未サポートです。"
-                    f"フォールバック値 '{fallback_value}' (型: {type(fallback_value).__name__}) を使用します。"
+                    f"キー '{key}' の値 '{self._shown(key, value_str)}' に対する型 '{expected_type.__name__}' の自動変換は未サポートです。"
+                    f"フォールバック値 '{self._shown(key, fallback_value)}' (型: {type(fallback_value).__name__}) を使用します。"
                 )
                 return fallback_value
         except ValueError as ve:  # int(), float(), bool() および手動raise ValueError
             self.logger.warning(
-                f"設定値 '{key}'='{value_str}' の型変換失敗 ({ve})。期待型: {expected_type.__name__}。 "
-                f"フォールバック値 '{fallback_value}' (型: {type(fallback_value).__name__}) を使用します。"
+                f"設定値 '{key}'='{self._shown(key, value_str)}' の型変換失敗 ({self._hide_in(key, value_str, ve)})。期待型: {expected_type.__name__}。 "
+                f"フォールバック値 '{self._shown(key, fallback_value)}' (型: {type(fallback_value).__name__}) を使用します。"
             )
             return fallback_value
         except Exception as e:  # その他の予期せぬエラー
             self.logger.error(
-                f"設定値 '{key}'='{value_str}' の型変換中に予期せぬエラー ({type(e).__name__}: {e})。 "
-                f"フォールバック値 '{fallback_value}' (型: {type(fallback_value).__name__}) を使用します。"
+                f"設定値 '{key}'='{self._shown(key, value_str)}' の型変換中に予期せぬエラー ({type(e).__name__}: {self._hide_in(key, value_str, e)})。 "
+                f"フォールバック値 '{self._shown(key, fallback_value)}' (型: {type(fallback_value).__name__}) を使用します。"
             )
             return fallback_value
 
@@ -319,8 +372,8 @@ class ConfigManager:
             # repr() を使うと型情報がより明確になることがある（特に文字列と数値）
             if old_value != new_value or type(old_value) != type(new_value):
                 self.logger.info(
-                    f"設定変更 key=[{key}]: {repr(old_value)} (型: {type(old_value).__name__}) "
-                    f"→ {repr(new_value)} (型: {type(new_value).__name__})"
+                    f"設定変更 key=[{key}]: {self._shown(key, old_value, True)} (型: {type(old_value).__name__}) "
+                    f"→ {self._shown(key, new_value, True)} (型: {type(new_value).__name__})"
                 )
 
     def config_generator(self):
@@ -402,27 +455,27 @@ class ConfigManager:
                 ):  # 値が実際に変更される場合のみログ出力と更新
                     self.config_dic[key] = converted_value
                     self.logger.info(
-                        f"設定値セット (型変換/検証済): key='{key}', value={repr(converted_value)} (入力: {repr(value_to_set)})"
+                        f"設定値セット (型変換/検証済): key='{key}', value={self._shown(key, converted_value, True)} (入力: {self._shown(key, value_to_set, True)})"
                     )
                 else:
                     self.logger.debug(
-                        f"設定値セット試行 (変更なし): key='{key}', value={repr(converted_value)}"
+                        f"設定値セット試行 (変更なし): key='{key}', value={self._shown(key, converted_value, True)}"
                     )
             else:
                 self.logger.warning(
-                    f"キー '{key}' に値 {repr(value_to_set)} (入力型: {type(value_to_set).__name__}) をセット試行しましたが、"
-                    f"期待型 '{expected_type.__name__}' への変換結果が不正です (結果: {repr(converted_value)}, 型: {type(converted_value).__name__})。"
+                    f"キー '{key}' に値 {self._shown(key, value_to_set, True)} (入力型: {type(value_to_set).__name__}) をセット試行しましたが、"
+                    f"期待型 '{expected_type.__name__}' への変換結果が不正です (結果: {self._shown(key, converted_value, True)}, 型: {type(converted_value).__name__})。"
                     "値は変更されません。"
                 )
         else:  # type_dic にキーがない (型定義がない) 場合
             if self.config_dic.get(key) != value_to_set:
                 self.config_dic[key] = value_to_set
                 self.logger.info(
-                    f"設定値セット (型定義なし): key='{key}', value={repr(value_to_set)}"
+                    f"設定値セット (型定義なし): key='{key}', value={self._shown(key, value_to_set, True)}"
                 )
             else:
                 self.logger.debug(
-                    f"設定値セット試行 (型定義なし, 変更なし): key='{key}', value={repr(value_to_set)}"
+                    f"設定値セット試行 (型定義なし, 変更なし): key='{key}', value={self._shown(key, value_to_set, True)}"
                 )
 
         # default_dic_initial にない新しいキーがセットされた場合にも対応
